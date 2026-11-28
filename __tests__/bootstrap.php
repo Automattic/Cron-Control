@@ -38,6 +38,9 @@ function _manually_load_plugin() {
 	if ( ! Cron_Control\Events_Store::is_installed() ) {
 		Cron_Control\Events_Store::instance()->install();
 		Cron_Control\register_adapter_hooks();
+	} elseif ( Cron_Control\Events_Store::needs_upgrade() ) {
+		// The table survives reruns, the options table does not.
+		Cron_Control\Events_Store::instance()->install();
 	}
 }
 tests_add_filter( 'muplugins_loaded', '_manually_load_plugin' );

@@ -171,6 +171,15 @@ class WP_Adapter_Tests extends \WP_UnitTestCase {
 		$this->assertEquals( 0, $result, 'nothing was cleared' );
 	}
 
+	public function test_pre_unschedule_hook_clears_more_than_one_batch() {
+		for ( $i = 0; $i < 1001; $i++ ) {
+			Utils::create_test_event( [ 'action' => 'test_pre_unschedule_hook_batches', 'timestamp' => time() + $i, 'args' => [ $i ] ] );
+		}
+
+		$this->assertSame( 1001, Cron_Control\pre_unschedule_hook( null, 'test_pre_unschedule_hook_batches' ) );
+		$this->assertSame( [], Events::query( [ 'action' => 'test_pre_unschedule_hook_batches' ] ) );
+	}
+
 	public function test_pre_get_scheduled_event() {
 		$event_details = (object) [
 			'hook'      => 'test_pre_get_scheduled_event',
@@ -230,6 +239,33 @@ class WP_Adapter_Tests extends \WP_UnitTestCase {
 		$this->assert_event_matches_expected_args( $flat_option[1], $test_events['due_two'] );
 		$this->assert_event_matches_expected_args( $flat_option[2], $test_events['future'] );
 		$this->assert_event_matches_expected_args( $flat_option[3], $test_events['recurring'] );
+	}
+
+	public function test_pre_clear_scheduled_hook_reads_every_page() {
+		$this->create_events_across_pages( 501, 'test_clear_pagination' );
+
+		$result = Cron_Control\pre_clear_scheduled_hook( null, 'test_clear_pagination', [] );
+
+		$this->assertSame( 501, $result );
+		$this->assertEmpty( Events::query( [ 'action' => 'test_clear_pagination', 'limit' => -1 ] ) );
+	}
+
+	public function test_pre_get_cron_option_reads_every_page() {
+		$this->create_events_across_pages( 501, 'test_cron_option_pagination' );
+
+		$cron_option = Cron_Control\pre_get_cron_option( false );
+
+		$this->assertCount( 502, $cron_option );
+	}
+
+	private function create_events_across_pages( int $count, string $action ): void {
+		for ( $i = 0; $i < $count; $i++ ) {
+			Utils::create_test_event( [
+				'action'    => $action,
+				'args'      => [],
+				'timestamp' => time() + $i,
+			] );
+		}
 	}
 
 	public function test_pre_update_cron_option() {
