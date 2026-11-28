@@ -10,7 +10,7 @@ namespace Automattic\WP\Cron_Control;
 class Events_Store extends Singleton {
 	const TABLE_SUFFIX = 'a8c_cron_control_jobs';
 
-	const DB_VERSION        = 1;
+	const DB_VERSION        = 2;
 	const DB_VERSION_OPTION = 'a8c_cron_control_db_version';
 
 	const STATUS_PENDING   = 'pending';
@@ -26,6 +26,8 @@ class Events_Store extends Singleton {
 
 			// Keep trying in case we weren't around during the site installation.
 			add_action( 'shutdown', array( $this, 'maybe_install_during_shutdown' ) );
+		} elseif ( self::needs_upgrade() ) {
+			add_action( 'shutdown', array( $this, 'maybe_upgrade_during_shutdown' ) );
 		}
 
 		// Handle adding/removing tables when subsites are created/deleted.
@@ -120,10 +122,31 @@ class Events_Store extends Singleton {
 		}
 	}
 
+	public static function needs_upgrade(): bool {
+		return (int) get_option( self::DB_VERSION_OPTION, 0 ) < self::DB_VERSION;
+	}
+
+	public function maybe_upgrade_during_shutdown() {
+		// Index builds can be slow on large tables, keep them out of anonymous and runner REST requests.
+		$is_cli   = defined( 'WP_CLI' ) && WP_CLI;
+		$is_admin = is_admin() && ! wp_doing_ajax() && current_user_can( 'manage_options' );
+
+		if ( ( ! $is_cli && ! $is_admin ) || ! self::needs_upgrade() ) {
+			return;
+		}
+
+		// Must outlast the index build, otherwise the next request starts a second one.
+		if ( wp_cache_add( 'upgrade_lock', true, 'cron-control', 15 * \MINUTE_IN_SECONDS ) ) {
+			$this->_prepare_table();
+		}
+	}
+
 	/**
 	 * Create the plugin's DB table when necessary
 	 */
 	protected function _prepare_table() {
+		global $wpdb;
+
 		// Use Core's method of creating/updating tables.
 		if ( ! function_exists( 'dbDelta' ) ) {
 			require_once ABSPATH . '/wp-admin/includes/upgrade.php';
@@ -134,37 +157,78 @@ class Events_Store extends Singleton {
 		// Define schema and create the table.
 		$schema = "CREATE TABLE `{$table_name}` (
 			`ID` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-
 			`timestamp` bigint(20) unsigned NOT NULL,
 			`action` varchar(255) NOT NULL,
 			`action_hashed` varchar(32) NOT NULL,
 			`instance` varchar(32) NOT NULL,
-
 			`args` longtext NOT NULL,
 			`schedule` varchar(255) DEFAULT NULL,
-			`interval` int unsigned DEFAULT 0,
+			`interval` int(10) unsigned DEFAULT 0,
 			`status` varchar(32) NOT NULL DEFAULT 'pending',
-
 			`created` datetime NOT NULL,
 			`last_modified` datetime NOT NULL,
-
 			PRIMARY KEY (`ID`),
 			UNIQUE KEY `ts_action_instance_status` (`timestamp`, `action` (191), `instance`, `status`),
-			KEY `status` (`status`)
-		) ENGINE=InnoDB;\n";
+			KEY `status` (`status`),
+			KEY `action_instance_status_ts` (`action` (191), `instance`, `status`, `timestamp`),
+			KEY `status_action_hashed_ts_id_instance` (`status`, `action_hashed`, `timestamp`, `ID`, `instance`)
+		) ENGINE=InnoDB;";
 
 		dbDelta( $schema, true );
 
-		// Confirm that the table was created, and set the option to prevent further updates.
-		$is_installed = self::table_exists( $table_name );
-		wp_cache_set( 'is_installed', $is_installed, 'cron-control' );
+		$has_srtm = property_exists( $wpdb, 'srtm' );
+		if ( $has_srtm ) {
+			// Replicas may not have the new schema yet.
+			$previous_srtm = $wpdb->srtm;
+			$wpdb->srtm    = true;
+		}
 
-		if ( $is_installed ) {
+		$table_exists = self::table_exists( $table_name );
+		wp_cache_set( 'is_installed', $table_exists, 'cron-control' );
+
+		if ( $table_exists && $this->has_required_indexes( $table_name ) ) {
 			update_option( self::DB_VERSION_OPTION, self::DB_VERSION );
+		}
+
+		if ( $has_srtm ) {
+			$wpdb->srtm = $previous_srtm;
 		}
 
 		// Clear caches now that the table exists.
 		self::flush_event_cache();
+	}
+
+	private function has_required_indexes( string $table_name ): bool {
+		global $wpdb;
+
+		// Table name is built from the trusted WPDB prefix. @codingStandardsIgnoreLine
+		$rows = $wpdb->get_results( "SHOW INDEX FROM `{$table_name}`", ARRAY_A );
+
+		$actual = [];
+		foreach ( (array) $rows as $row ) {
+			$column = $row['Column_name'] . ( is_null( $row['Sub_part'] ) ? '' : '(' . $row['Sub_part'] . ')' );
+			$actual[ $row['Key_name'] ][ (int) $row['Seq_in_index'] ] = $column;
+		}
+
+		$expected = [
+			'PRIMARY'                             => [ 'ID' ],
+			'ts_action_instance_status'           => [ 'timestamp', 'action(191)', 'instance', 'status' ],
+			'action_instance_status_ts'           => [ 'action(191)', 'instance', 'status', 'timestamp' ],
+			'status_action_hashed_ts_id_instance' => [ 'status', 'action_hashed', 'timestamp', 'ID', 'instance' ],
+		];
+
+		foreach ( $expected as $name => $columns ) {
+			if ( ! isset( $actual[ $name ] ) ) {
+				return false;
+			}
+
+			ksort( $actual[ $name ] );
+			if ( array_values( $actual[ $name ] ) !== $columns ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	/**
@@ -359,6 +423,10 @@ class Events_Store extends Singleton {
 				'default'    => 1,
 				'validation' => fn( $page ) => is_int( $page ) && $page >= 1,
 			],
+			'after_id'      => [
+				'default'    => null,
+				'validation' => 'is_int',
+			],
 			'orderby'       => [
 				'default'    => 'timestamp',
 				'validation' => fn( $orderby ) => is_null( $orderby ) || ( is_string( $orderby ) && in_array( $orderby, [ 'timestamp', 'ID' ], true ) ),
@@ -379,6 +447,11 @@ class Events_Store extends Singleton {
 					return [];
 				}
 			}
+		}
+
+		if ( isset( $parsed_args['after_id'] ) && 'ID' !== $parsed_args['orderby'] ) {
+			trigger_error( 'Cron-Control: after_id requires orderby ID', E_USER_WARNING );
+			return [];
 		}
 
 		$table = $this->get_table_name();
@@ -446,6 +519,11 @@ class Events_Store extends Singleton {
 			}
 		}
 
+		if ( isset( $parsed_args['after_id'] ) ) {
+			$sql           .= strtoupper( $parsed_args['order'] ) === 'ASC' ? ' AND ID > %d' : ' AND ID < %d';
+			$placeholders[] = $parsed_args['after_id'];
+		}
+
 		if ( ! is_null( $parsed_args['orderby'] ) ) {
 			$sql .= ' ORDER BY ' . $parsed_args['orderby'];
 			$sql .= strtoupper( $parsed_args['order'] ) === 'ASC' ? ' ASC' : ' DESC';
@@ -492,6 +570,62 @@ class Events_Store extends Singleton {
 		}
 
 		return $results;
+	}
+
+	/**
+	 * Due events reduce_queue() can pick from: up to $limit + 1 rows from each of the $limit earliest actions, all rows of $unbounded_action_hashes.
+	 *
+	 * The extra row per action makes the result exceed $limit whenever an action was cut off,
+	 * so callers trim it with reduce_queue() exactly as they would the full set.
+	 *
+	 * @param int      $due_before              Latest timestamp to include.
+	 * @param int      $limit                   Queue size.
+	 * @param string[] $unbounded_action_hashes Internal action hashes.
+	 * @return object[] ID, timestamp, action_hashed, instance.
+	 */
+	public function _query_due_event_candidates( int $due_before, int $limit, array $unbounded_action_hashes ): array {
+		global $wpdb;
+
+		$table = $this->get_table_name();
+
+		// Grouping by the whole index prefix enables a loose index scan.
+		$first_due = $wpdb->get_results( $wpdb->prepare(
+			"SELECT action_hashed, MIN(timestamp) AS first_due FROM `{$table}` WHERE status = %s AND timestamp <= %d GROUP BY status, action_hashed", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			self::STATUS_PENDING,
+			$due_before
+		) );
+
+		$unbounded = [];
+		$bounded   = [];
+		foreach ( (array) $first_due as $row ) {
+			if ( in_array( $row->action_hashed, $unbounded_action_hashes, true ) ) {
+				$unbounded[] = $row->action_hashed;
+			} else {
+				$bounded[ $row->action_hashed ] = (int) $row->first_due;
+			}
+		}
+
+		$bounded_order = array_keys( $bounded );
+		usort( $bounded_order, fn( $a, $b ) => [ $bounded[ $a ], $a ] <=> [ $bounded[ $b ], $b ] );
+		$bounded = array_slice( $bounded_order, 0, $limit );
+
+		$branch   = "SELECT ID, timestamp, action_hashed, instance FROM `{$table}` WHERE status = %s AND action_hashed = %s AND timestamp <= %d";
+		$branches = [];
+		foreach ( $bounded as $action_hashed ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
+			$branches[] = $wpdb->prepare( "({$branch} ORDER BY timestamp ASC, ID ASC LIMIT %d)", self::STATUS_PENDING, $action_hashed, $due_before, $limit + 1 );
+		}
+		foreach ( $unbounded as $action_hashed ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders
+			$branches[] = $wpdb->prepare( "({$branch})", self::STATUS_PENDING, $action_hashed, $due_before );
+		}
+
+		if ( empty( $branches ) ) {
+			return [];
+		}
+
+		// Same tie order as the cut above.
+		return (array) $wpdb->get_results( implode( ' UNION ALL ', $branches ) . ' ORDER BY timestamp ASC, action_hashed ASC, ID ASC' ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 	}
 
 	private static function validate_status( $status ): bool {

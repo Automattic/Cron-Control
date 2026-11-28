@@ -98,16 +98,28 @@ class Events extends Singleton {
 	 * @return array Events to be run in the next batch.
 	 */
 	public function get_events( $job_queue_size = null, $job_queue_window = null ): array {
-		$job_queue_size   = is_null( $job_queue_size ) ? JOB_QUEUE_SIZE : $job_queue_size;
+		$job_queue_size   = max( 1, min( absint( $job_queue_size ?? JOB_QUEUE_SIZE ), JOB_QUEUE_SIZE_MAX ) );
 		$job_queue_window = is_null( $job_queue_window ) ? JOB_QUEUE_WINDOW_IN_SECONDS : $job_queue_window;
 
-		// Grab relevant events that are due, or soon will be.
-		$current_time = time();
-		$events = self::query( [
-			'timestamp' => [ 'from' => 0, 'to' => $current_time + $job_queue_window ],
-			'status'    => Events_Store::STATUS_PENDING,
-			'limit'     => -1, // Need to get all, to ensure we grab internals even when queue is backed up.
-		] );
+		$due_before      = time() + $job_queue_window;
+		$internal_hashes = Internal_Events::instance()->get_internal_action_hashes();
+
+		// action is hashed to avoid information disclosure.
+		if ( $this->use_projected_event_selection() ) {
+			$events = array_map(
+				fn( $row ) => [ 'timestamp' => (int) $row->timestamp, 'action' => $row->action_hashed, 'instance' => $row->instance ],
+				Events_Store::instance()->_query_due_event_candidates( $due_before, $job_queue_size, $internal_hashes )
+			);
+		} else {
+			$events = array_map(
+				fn( $event ) => [ 'timestamp' => $event->get_timestamp(), 'action' => md5( $event->get_action() ), 'instance' => $event->get_instance() ],
+				self::query( [
+					'timestamp' => [ 'from' => 0, 'to' => $due_before ],
+					'status'    => Events_Store::STATUS_PENDING,
+					'limit'     => -1, // Need to get all, to ensure we grab internals even when queue is backed up.
+				] )
+			);
+		}
 
 		// That was easy.
 		if ( empty( $events ) ) {
@@ -117,18 +129,11 @@ class Events extends Singleton {
 		$current_events  = [];
 		$internal_events = [];
 		foreach ( $events as $event ) {
-			// action is hashed to avoid information disclosure.
-			$event_data_public = [
-				'timestamp' => $event->get_timestamp(),
-				'action'    => md5( $event->get_action() ),
-				'instance'  => $event->get_instance(),
-			];
-
 			// Queue internal events separately to avoid them being blocked.
-			if ( $event->is_internal() ) {
-				$internal_events[] = $event_data_public;
+			if ( in_array( $event['action'], $internal_hashes, true ) ) {
+				$internal_events[] = $event;
 			} else {
-				$current_events[] = $event_data_public;
+				$current_events[] = $event;
 			}
 		}
 
@@ -140,6 +145,11 @@ class Events extends Singleton {
 		// Combine with Internal Events.
 		// TODO: un-nest array, which is nested for legacy reasons.
 		return [ 'events' => array_merge( $current_events, $internal_events ) ];
+	}
+
+	private function use_projected_event_selection(): bool {
+		// Without the schema v2 index every bounded query would scan the table.
+		return ! Events_Store::needs_upgrade() && apply_filters( 'a8c_cron_control_use_projected_event_selection', true );
 	}
 
 	/**
