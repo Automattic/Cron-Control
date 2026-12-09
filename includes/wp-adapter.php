@@ -9,6 +9,9 @@ function register_adapter_hooks() {
 	// Core filters added in WP 5.1, allowing us to fully use the custom event's store.
 	add_filter( 'pre_schedule_event', __NAMESPACE__ . '\\pre_schedule_event', 10, 2 );
 	add_filter( 'pre_reschedule_event', __NAMESPACE__ . '\\pre_reschedule_event', 10, 2 );
+	// Right after the two above, to receive their result.
+	add_filter( 'pre_schedule_event', __NAMESPACE__ . '\\keep_result_from_later_callbacks', 10, 2 );
+	add_filter( 'pre_reschedule_event', __NAMESPACE__ . '\\keep_result_from_later_callbacks', 10, 2 );
 	add_filter( 'pre_unschedule_event', __NAMESPACE__ . '\\pre_unschedule_event', 10, 4 );
 	add_filter( 'pre_clear_scheduled_hook', __NAMESPACE__ . '\\pre_clear_scheduled_hook', 10, 3 );
 	add_filter( 'pre_unschedule_hook', __NAMESPACE__ . '\\pre_unschedule_hook', 10, 2 );
@@ -104,6 +107,36 @@ function pre_reschedule_event( $pre, $event ) {
 	}
 
 	return $event->reschedule();
+}
+
+/**
+ * Keep Cron Control's result for core. A callback that runs later and returns null, such as one added with add_action()
+ * (WP Activity Log adds one to both filters), makes core try to schedule the event itself. That fails once Cron Control
+ * has handled the event, so core reports an event Cron Control scheduled as not scheduled. A callback added while the
+ * filter runs comes after every callback already on it, so it can hand Cron Control's result back to core.
+ *
+ * @param bool|WP_Error|null $pre   The result so far.
+ * @param stdClass           $event Event data object.
+ * @return bool|WP_Error|null The result, unchanged.
+ */
+function keep_result_from_later_callbacks( $pre, $event ) {
+	if ( null === $pre ) {
+		return $pre;
+	}
+
+	$filter      = current_filter();
+	$restore_pre = function ( $later_pre, $later_event ) use ( $filter, $pre, $event, &$restore_pre ) {
+		// An event scheduled by another callback while this filter runs.
+		if ( $later_event !== $event ) {
+			return $later_pre;
+		}
+
+		remove_filter( $filter, $restore_pre, PHP_INT_MAX );
+		return null === $later_pre ? $pre : $later_pre;
+	};
+	add_filter( $filter, $restore_pre, PHP_INT_MAX, 2 );
+
+	return $pre;
 }
 
 /**

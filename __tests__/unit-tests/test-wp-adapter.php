@@ -80,6 +80,20 @@ class WP_Adapter_Tests extends \WP_UnitTestCase {
 		$this->assertEquals( 'cron-control:wp:event-not-found', $fail_result->get_error_code() );
 	}
 
+	public function test_later_callback_returning_null_keeps_result() {
+		// Like WP Activity Log's callbacks: added with add_action(), so they return null.
+		$returns_null = function () {};
+		add_action( 'pre_schedule_event', $returns_null, PHP_INT_MAX );
+		add_action( 'pre_reschedule_event', $returns_null, PHP_INT_MAX );
+
+		$timestamp = time() - 500;
+		$this->assertTrue( wp_schedule_event( $timestamp, 'hourly', 'test_later_callback_returning_null', [], true ) );
+		$this->assertTrue( wp_reschedule_event( $timestamp, 'hourly', 'test_later_callback_returning_null', [], true ) );
+
+		$event = Event::find( [ 'action' => 'test_later_callback_returning_null' ] );
+		$this->assertEquals( $timestamp + HOUR_IN_SECONDS, $event->get_timestamp() );
+	}
+
 	public function test_pre_unschedule_event() {
 		$event = (object) [
 			'timestamp' => time(),
