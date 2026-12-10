@@ -1,19 +1,50 @@
+# Updates are batched into as few PRs as possible:
+# - all composer and npm minor and patch updates arrive in one weekly `minor-and-patch` PR per ecosystem;
+# - majors arrive one package per PR;
+# - security fixes arrive in one `security-updates` PR per ecosystem per Dependabot run;
+# - GitHub Actions updates arrive in one weekly `github-actions` PR.
+#
+# To move one package out of the `minor-and-patch` PR into its own (e.g. it breaks CI), add it to the
+# group's `exclude-patterns`. Dependabot then opens a separate PR for it and leaves it out of the batch.
+# Remove the exclusion once that PR merges.
 version: 2
 updates:
   - directory: /
     open-pull-requests-limit: 15
     package-ecosystem: composer
     schedule:
-      interval: daily
+      interval: weekly
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns:
+          - '*'
+      minor-and-patch:
+        patterns:
+          - '*'
+        update-types: ['minor', 'patch']
 
   - directory: /
     open-pull-requests-limit: 15
     package-ecosystem: github-actions
     schedule:
-      interval: daily
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - '*'
 
   - directory: /
     open-pull-requests-limit: 15
     package-ecosystem: npm
     schedule:
-      interval: daily
+      interval: weekly
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns:
+          - '*'
+      minor-and-patch:
+        patterns:
+          - '*'
+        update-types: ['minor', 'patch']
