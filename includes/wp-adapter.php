@@ -20,6 +20,25 @@ function register_adapter_hooks() {
 	add_filter( 'pre_update_option_cron', __NAMESPACE__ . '\\pre_update_cron_option', 10, 2 );
 }
 
+function query_all_events_in_batches( array $query_args = [] ): array {
+	$limit = 500;
+
+	$query_args['limit']   = $limit;
+	$query_args['orderby'] = 'ID';
+	$query_args['order']   = 'ASC';
+	unset( $query_args['page'], $query_args['after_id'] );
+
+	$all_events = [];
+
+	do {
+		$events = Events::query( $query_args );
+		array_push( $all_events, ...$events );
+		$query_args['after_id'] = $events ? end( $events )->get_id() : null;
+	} while ( count( $events ) === $limit );
+
+	return $all_events;
+}
+
 /**
  * Intercept event scheduling.
  *
@@ -146,32 +165,31 @@ function pre_clear_scheduled_hook( $pre, $hook, $args ) {
 		return $pre;
 	}
 
+	// Completed events drop out of the default active statuses, so each pass fetches the next batch.
+	// No ordering, so the action/instance index serves the lookup instead of a primary key scan.
 	$query_args = [
-		'action' => $hook,
-		'args'   => $args,
-		'limit'  => 500,
-		'page'   => 1,
+		'action'  => $hook,
+		'args'    => $args,
+		'limit'   => 500,
+		'orderby' => null,
 	];
 
-	// First grab all the events before making any changes (avoiding pagination complexities).
-	$all_events = [];
-	do {
-		$events     = Events::query( $query_args );
-		$all_events = array_merge( $all_events, $events );
-
-		++$query_args['page'];
-	} while ( ! empty( $events ) );
-
+	$cleared        = 0;
 	$all_successful = true;
-	foreach ( $all_events as $event ) {
-		$result = $event->complete();
+	do {
+		$events = Events::query( $query_args );
 
-		if ( true !== $result ) {
-			$all_successful = false;
+		foreach ( $events as $event ) {
+			if ( true === $event->complete() ) {
+				++$cleared;
+			} else {
+				$all_successful = false;
+			}
 		}
-	}
+		// A failed event would be fetched again, stop instead of looping on it.
+	} while ( $all_successful && count( $events ) === $query_args['limit'] );
 
-	return $all_successful ? count( $all_events ) : new WP_Error( 'cron-control:wp:failed-event-deleting' );
+	return $all_successful ? $cleared : new WP_Error( 'cron-control:wp:failed-event-deleting' );
 }
 
 /**
@@ -247,15 +265,7 @@ function pre_get_cron_option( $pre ) {
 	}
 
 	// For maximum BC, we need to truly give all events here.
-	// Stepping in increments of 500 to allow query caching to do it's job.
-	$query_args = [ 'limit' => 500, 'page' => 1 ];
-	$all_events = [];
-	do {
-		$events     = Events::query( $query_args );
-		$all_events = array_merge( $all_events, $events );
-
-		++$query_args['page'];
-	} while ( ! empty( $events ) );
+	$all_events = query_all_events_in_batches();
 
 	$cron_array = Events::format_events_for_wp( $all_events );
 	$cron_array['version'] = 2; // a legacy core thing

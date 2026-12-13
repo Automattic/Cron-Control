@@ -261,6 +261,136 @@ class Events_Tests extends \WP_UnitTestCase {
 		$this->check_get_events( $results, $window_events );
 	}
 
+	public function test_get_events_clamps_queue_size() {
+		$max = \Automattic\WP\Cron_Control\JOB_QUEUE_SIZE_MAX;
+
+		for ( $i = 0; $i <= $max; $i++ ) {
+			Utils::create_test_event( [
+				'action'    => 'test_clamp_' . $i,
+				'timestamp' => 100 + $i,
+			] );
+		}
+
+		$this->assertCount( $max, Events::instance()->get_events( 1000 )['events'], 'Large queue size should be clamped to the maximum.' );
+		$this->assertCount( 1, Events::instance()->get_events( 0 )['events'], 'Zero queue size should be clamped to one.' );
+	}
+
+	public function test_get_events_includes_internal_events_beyond_queue_size() {
+		Utils::create_test_event( [
+			'action'    => 'test_bounded_regular_event',
+			'timestamp' => 100,
+		] );
+
+		$internal_action = 'a8c_cron_control_purge_completed_events';
+		foreach ( [ 101, 102, 103 ] as $timestamp ) {
+			Utils::create_test_event( [
+				'action'    => $internal_action,
+				'args'      => [ $timestamp ],
+				'timestamp' => $timestamp,
+			] );
+		}
+
+		$events = Events::instance()->get_events( 1 )['events'];
+
+		$this->assertCount( 4, $events, 'Internal events should bypass the regular queue cap.' );
+		$this->assertSame( md5( 'test_bounded_regular_event' ), $events[0]['action'], 'Regular events should come first.' );
+		$this->assertSame( md5( $internal_action ), $events[1]['action'] );
+		$this->assertSame( md5( $internal_action ), $events[2]['action'] );
+		$this->assertSame( md5( $internal_action ), $events[3]['action'] );
+	}
+
+	public function test_get_events_uses_stored_identifiers_in_projected_mode() {
+		$this->create_event_with_stored_hash( 'stored-hash' );
+
+		$events = Events::instance()->get_events( 1 )['events'];
+
+		$this->assertSame( 'stored-hash', $events[0]['action'] );
+	}
+
+	public function test_get_events_can_restore_legacy_selection() {
+		$this->create_event_with_stored_hash( 'stored-hash' );
+
+		add_filter( 'a8c_cron_control_use_projected_event_selection', '__return_false' );
+		try {
+			$events = Events::instance()->get_events( 1 )['events'];
+		} finally {
+			remove_filter( 'a8c_cron_control_use_projected_event_selection', '__return_false' );
+		}
+
+		$this->assertSame( md5( 'test_stored_identifier_event' ), $events[0]['action'] );
+	}
+
+	public function test_get_events_projected_selection_matches_legacy() {
+		$n = 0;
+		foreach ( [ 'a' => 30, 'b' => 3, 'c' => 12, 'd' => 1, 'e' => 20, 'f' => 7 ] as $action => $count ) {
+			for ( $i = 0; $i < $count; $i++ ) {
+				// Distinct, interleaved timestamps: legacy order of ties is undefined.
+				Utils::create_test_event( [ 'action' => 'test_equivalence_' . $action, 'timestamp' => 2000 + ( ++$n * 37 ) % 1009, 'args' => [ $i ] ] );
+			}
+		}
+		Utils::create_test_event( [ 'action' => 'test_equivalence_future', 'timestamp' => time() + DAY_IN_SECONDS ] );
+		Utils::create_test_event( [ 'action' => 'a8c_cron_control_purge_completed_events', 'timestamp' => 1001 ] );
+
+		foreach ( [ 1, 4, 6, 10, 25, 250 ] as $queue_size ) {
+			$projected = Events::instance()->get_events( $queue_size );
+
+			add_filter( 'a8c_cron_control_use_projected_event_selection', '__return_false' );
+			try {
+				$legacy = Events::instance()->get_events( $queue_size );
+			} finally {
+				remove_filter( 'a8c_cron_control_use_projected_event_selection', '__return_false' );
+			}
+
+			$this->assertSame( $legacy, $projected, "Selection for queue size {$queue_size} should match the legacy queue." );
+		}
+	}
+
+	public function test_get_events_projected_selection_matches_legacy_for_one_backed_up_action() {
+		for ( $i = 0; $i < 100; $i++ ) {
+			Utils::create_test_event( [ 'action' => 'test_backed_up_action', 'timestamp' => 2000 + $i, 'args' => [ $i ] ] );
+		}
+
+		foreach ( [ 10, 15, 16, 50, 99, 100, 250 ] as $queue_size ) {
+			$projected = Events::instance()->get_events( $queue_size );
+
+			add_filter( 'a8c_cron_control_use_projected_event_selection', '__return_false' );
+			try {
+				$legacy = Events::instance()->get_events( $queue_size );
+			} finally {
+				remove_filter( 'a8c_cron_control_use_projected_event_selection', '__return_false' );
+			}
+
+			$this->assertSame( $legacy, $projected, "Selection for queue size {$queue_size} should match the legacy queue." );
+		}
+
+		$this->assertCount( 15, Events::instance()->get_events( 50 )['events'], 'A backed-up action is capped per batch.' );
+	}
+
+	public function test_get_events_uses_legacy_selection_until_schema_is_upgraded() {
+		$this->create_event_with_stored_hash( 'stored-hash' );
+		update_option( Events_Store::DB_VERSION_OPTION, Events_Store::DB_VERSION - 1 );
+
+		try {
+			$events = Events::instance()->get_events( 1 )['events'];
+		} finally {
+			update_option( Events_Store::DB_VERSION_OPTION, Events_Store::DB_VERSION );
+		}
+
+		$this->assertSame( md5( 'test_stored_identifier_event' ), $events[0]['action'], 'The legacy path hashes the action name.' );
+	}
+
+	private function create_event_with_stored_hash( string $action_hash ) {
+		$instance = Event::create_instance_hash( [] );
+		Events_Store::instance()->_create_event( [
+			'status'        => Events_Store::STATUS_PENDING,
+			'action'        => 'test_stored_identifier_event',
+			'action_hashed' => $action_hash,
+			'timestamp'     => 100,
+			'args'          => serialize( [] ),
+			'instance'      => $instance,
+		] );
+	}
+
 	private function check_get_events( $results, $desired_results ) {
 		$this->assertEquals( count( $results['events'] ), count( $desired_results ), 'Incorrect number of events returned' );
 

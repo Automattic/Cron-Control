@@ -10,10 +10,12 @@ namespace Automattic\WP\Cron_Control;
 /**
  * Adjustable queue size and concurrency limits, to facilitate scaling
  */
+const JOB_QUEUE_SIZE_MAX = 250;
+
 $job_queue_size = 10;
 if ( defined( 'CRON_CONTROL_JOB_QUEUE_SIZE' ) && is_numeric( \CRON_CONTROL_JOB_QUEUE_SIZE ) ) {
 	$job_queue_size = absint( \CRON_CONTROL_JOB_QUEUE_SIZE );
-	$job_queue_size = max( 1, min( $job_queue_size, 250 ) );
+	$job_queue_size = max( 1, min( $job_queue_size, JOB_QUEUE_SIZE_MAX ) );
 }
 define( __NAMESPACE__ . '\JOB_QUEUE_SIZE', $job_queue_size );
 unset( $job_queue_size );

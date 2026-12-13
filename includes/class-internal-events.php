@@ -134,6 +134,10 @@ class Internal_Events extends Singleton {
 		return in_array( $action, wp_list_pluck( $this->internal_events, 'action' ), true );
 	}
 
+	public function get_internal_action_hashes(): array {
+		return array_values( array_unique( array_map( 'md5', wp_list_pluck( $this->internal_events, 'action' ) ) ) );
+	}
+
 	/*
 	|--------------------------------------------------------------------------
 	| Internal Event Callbacks
