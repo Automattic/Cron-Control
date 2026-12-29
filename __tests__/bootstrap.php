@@ -19,7 +19,25 @@ require_once $_tests_dir . '/includes/functions.php';
  * Manually load the plugin being tested.
  */
 function _manually_load_plugin() {
-	define( 'WP_CRON_CONTROL_SECRET', 'testtesttest' );
+	// Simulate a request for the run route during early plugin startup.
+	$mode = getenv( 'CRON_CONTROL_TEST_REST' );
+	if ( false !== $mode ) {
+		define( 'CRON_CONTROL_JOB_QUEUE_SIZE', 2 );
+		$_SERVER['REQUEST_URI'] = '/wp-json/cron-control/v1/event';
+	}
+
+	switch ( $mode ) {
+		case 'unset':
+			break;
+		case 'disabled':
+			define( 'WP_CRON_CONTROL_SECRET', false );
+			break;
+		case 'empty':
+			define( 'WP_CRON_CONTROL_SECRET', '' );
+			break;
+		default:
+			define( 'WP_CRON_CONTROL_SECRET', 'testtesttest' );
+	}
 
 	define(
 		'CRON_CONTROL_ADDITIONAL_INTERNAL_EVENTS',
